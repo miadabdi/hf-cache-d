@@ -1008,18 +1008,30 @@ func TestXErrorCodeOn404s(t *testing.T) {
 	}
 }
 
-// TestConcurrentColdGetSingleflight: N simultaneous cold GETs of the same
-// file must produce exactly ONE upstream CDN fetch (the others wait and
-// share the result via the manifest), not N racing transfers.
+// TestConcurrentColdGetSingleflight: cold GETs that join before the first
+// file byte share exactly one upstream CDN fetch and receive the full body.
+// Late joiners intentionally stream through their own upstream fetch.
 func TestConcurrentColdGetSingleflight(t *testing.T) {
 	up, f := newFakeUpstream(t)
-	body := bytes.Repeat([]byte("sf-"), 300*1024) // ~900 KiB
+	body := bytes.Repeat([]byte("sf-"), 300*1024) // 900 KiB
 	addFile(t, f, "sf.bin", body)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCDN := func() { releaseOnce.Do(func() { close(release) }) }
+	cdnHandler := f.cdn.Config.Handler
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		cdnHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(cdn.Close)
+	f.cdn = cdn
 	st := newMemStore()
 	p, _ := newTestProxy(t, up.URL, st)
 	srv := newTestServer(p)
 	defer srv.Close()
 
+	// Unblock the detached leader before closing the servers, even on failure.
+	defer releaseCDN()
 	const n = 8
 	var wg sync.WaitGroup
 	results := make([][]byte, n)
@@ -1035,18 +1047,31 @@ func TestConcurrentColdGetSingleflight(t *testing.T) {
 			results[i] = got
 		}(i)
 	}
+	// Do not release any upstream bytes until every follower has subscribed.
+	waitFor(t, 5*time.Second, func() bool {
+		tr := p.currentTransfer(fileKey(sha1, "org/name", "sf.bin"))
+		if tr == nil {
+			return false
+		}
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		return len(tr.subs) == n-1
+	}, "all singleflight subscribers")
+	releaseCDN()
 	wg.Wait()
 	for i, got := range results {
 		if !bytes.Equal(got, body) {
-			t.Errorf("cold GET %d body mismatch (%d bytes, got %d want %d)", i, len(got), len(got), len(body))
+			t.Errorf("cold GET %d body mismatch (got %d bytes, want %d)", i, len(got), len(body))
 		}
 	}
 
-	// Exactly one upstream file GET hit the CDN, no matter how the N
-	// requests interleaved.
-	waitFor(t, 5*time.Second, func() bool {
-		return f.cdnSeen["/org/name/resolve/"+sha1+"/sf.bin"] == 1
-	}, "exactly one upstream fetch")
+	// All clients joined within the sharing window: exactly one CDN fetch.
+	f.mu.Lock()
+	fetches := f.cdnSeen["/org/name/resolve/"+sha1+"/sf.bin"]
+	f.mu.Unlock()
+	if fetches != 1 {
+		t.Fatalf("upstream fetches = %d, want 1", fetches)
+	}
 }
 
 // TestColdRangeGETTriggersWarm: a cold ranged GET that relays a 206 must

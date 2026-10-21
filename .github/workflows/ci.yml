@@ -45,7 +45,7 @@ jobs:
         run: |
           go vet ./...
           go test -race ./...
-          go test -tags s3compose -race -v ./... > /tmp/s3compose-tests.log 2>&1 || { grep -E '^--- FAIL:|^FAIL|^--- SKIP:' /tmp/s3compose-tests.log || true; exit 1; }
+          go test -tags s3compose -race -v ./... > /tmp/s3compose-tests.log 2>&1 || { cat /tmp/s3compose-tests.log; exit 1; }
           for name in TestProxyAgainstRealStore TestFileLaneAgainstRealStore TestPutGetRoundtripMultiMB; do
             grep -q -- "--- PASS: $name " /tmp/s3compose-tests.log || { echo "integration test $name did not run"; exit 1; }
           done
@@ -59,7 +59,7 @@ jobs:
 
       - name: Real-client compatibility suite
         run: |
-          go test -tags client ./test/ -run TestHFClient -v -timeout 600s > /tmp/client-tests.log 2>&1 || { grep -E '^--- FAIL:|^FAIL|^--- SKIP:' /tmp/client-tests.log || true; exit 1; }
+          go test -tags client ./test/ -run TestHFClient -v -timeout 600s > /tmp/client-tests.log 2>&1 || { cat /tmp/client-tests.log; exit 1; }
           for name in TestHFClientPublicSnapshot TestHFClientSealedModel; do
             grep -q -- "--- PASS: $name " /tmp/client-tests.log || { echo "client test $name did not run"; exit 1; }
           done
