@@ -681,10 +681,9 @@ func (p *Proxy) serveGetMiss(w http.ResponseWriter, r *http.Request, repo, sha, 
 
 // serveFromTransfer joins a live transfer as a subscriber and streams its
 // bytes to the client as they arrive. Returns true when the response was
-// fully handled here; false when the join window was already closed (the
-// caller falls back to warm-serve or takeover) or the subscriber was
-// dropped mid-stream (caller falls back to warm-serve; the leader keeps
-// caching either way).
+// fully handled here; false when the join window was already closed. A
+// dropped subscriber or failed leader aborts the committed response so the
+// client can retry without appending a fallback body to partial bytes.
 func (p *Proxy) serveFromTransfer(w http.ResponseWriter, r *http.Request, t *transfer) bool {
 	ch, ok := t.subscribe()
 	if !ok {
@@ -708,7 +707,9 @@ func (p *Proxy) serveFromTransfer(w http.ResponseWriter, r *http.Request, t *tra
 
 	for chunk := range ch {
 		if chunk == nil {
-			flusher.Flush()
+			if flusher != nil {
+				flusher.Flush()
+			}
 			return true // clean EOF from the leader
 		}
 		if _, err := w.Write(chunk); err != nil {
@@ -718,9 +719,9 @@ func (p *Proxy) serveFromTransfer(w http.ResponseWriter, r *http.Request, t *tra
 			flusher.Flush()
 		}
 	}
-	// Channel closed without EOF marker: we were dropped (slow) or the
-	// leader failed. Fall through — the caller re-checks the manifest.
-	return false
+	// Dropped (slow) or leader failed: headers and possibly bytes are already
+	// committed. Abort rather than append a fallback body or signal clean EOF.
+	panic(http.ErrAbortHandler)
 }
 
 // currentTransfer returns the live transfer for key (the leader's own).
@@ -856,15 +857,6 @@ func (p *Proxy) teeTransfer(w io.Writer, resp *http.Response, ctx context.Contex
 	clientGone, storeGone := false, false
 	var relayed int64
 	resumes := 0
-	failSubs := func(err error) {
-		// Best-effort error signal to subscribers: a non-nil chunk means
-		// failure; each subscriber's channel is buffered/dropped, so this
-		// never blocks.
-		if t != nil {
-			t.broadcast([]byte{0})
-		}
-		_ = err
-	}
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
@@ -916,26 +908,22 @@ func (p *Proxy) teeTransfer(w io.Writer, resp *http.Response, ctx context.Contex
 			// behavior); abort the upload and publish nothing.
 			pw.CloseWithError(fmt.Errorf("upstream read: %w", rerr))
 			log.Printf("upstream read %s/%s after %d bytes: %v (no resume, not published)", repo, file, relayed, rerr)
-			failSubs(rerr)
 			return
 		}
 	}
-	pw.Close()                  // EOF: let the upload finish
+	pw.Close() // EOF: let the upload finish
+	if t != nil {
+		t.broadcast(nil) // upstream complete: subscribers need not wait for caching
+	}
 	p.m.AddBytesPulled(relayed) // full-body ingest only: ranged relays store nothing
 
 	if perr := <-putDone; perr != nil {
 		// Client got the full body; the partial object is garbage and stays
 		// unpublished. Task 6's integrity pass covers retention.
 		log.Printf("store put %s: %v (object is garbage, not published)", key, perr)
-		if t != nil {
-			t.broadcast([]byte{0}) // failure marker to subscribers
-		}
 		return
 	}
 	p.publishFile(ctx, repo, sha, file, hex.EncodeToString(hash.Sum(nil)), relayed)
-	if t != nil {
-		t.broadcast(nil) // clean EOF marker: subscribers finish their streams
-	}
 }
 
 // maxResumes bounds Range-resume attempts after mid-body upstream cuts.
@@ -1014,7 +1002,7 @@ func (p *Proxy) relayColdRange(w http.ResponseWriter, r *http.Request, repo, sha
 // the tee loop; concurrent waiters for the same key JOIN the transfer as
 // subscribers and receive the stream as it happens (a byteless waiter is
 // the fleet defect — hf_hub aborts after 10s of zero bytes). A subscriber
-// whose buffer fills (slow client) is dropped back to wait-for-manifest;
+// whose buffer fills (slow client) is dropped and its response aborted;
 // it can never stall the leader or other subscribers. The map is bounded
 // by concurrent transfers, not by request count.
 // ponytail: process-local; a second instance would need store-side
@@ -1084,9 +1072,8 @@ func (t *transfer) unsubscribe(ch chan []byte) {
 }
 
 // broadcast hands one chunk to every live subscriber without blocking: a
-// full buffer drops that subscriber (it re-serves from the manifest once
-// done). A nil chunk signals successful EOF, a non-nil chunk with
-// len==1&&chunk[0]==0 is the failure marker.
+// full buffer closes and drops that subscriber so its response is aborted.
+// A nil chunk signals successful EOF; close without nil signals failure.
 func (t *transfer) broadcast(chunk []byte) {
 	t.mu.Lock()
 	t.streamed = true
@@ -1096,6 +1083,7 @@ func (t *transfer) broadcast(chunk []byte) {
 		case ch <- chunk:
 		default:
 			delete(t.subs, ch) // slow subscriber: drop, never stall the leader
+			close(ch)
 		}
 	}
 }
@@ -1131,8 +1119,12 @@ func (p *Proxy) endTransfer(key string, t *transfer, err error) {
 	}
 	t.finished = true
 	t.err = err
-	t.mu.Unlock()
 	close(t.done)
+	for ch := range t.subs {
+		close(ch)
+		delete(t.subs, ch)
+	}
+	t.mu.Unlock()
 }
 
 // fetchFile is the file lane's retrying fetch: one retry on connection

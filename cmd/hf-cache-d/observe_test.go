@@ -320,6 +320,38 @@ func TestLogMiddlewareRedactsNothingSensitiveAndCounts(t *testing.T) {
 	}
 }
 
+func TestLogMiddlewareAccountsAfterAbort(t *testing.T) {
+	c := &metrics.Counters{}
+	var buf bytes.Buffer
+	h := logMiddleware(c, log.New(&buf, "", 0))(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "abc")
+		panic(http.ErrAbortHandler)
+	}))
+
+	var aborted any
+	func() {
+		defer func() { aborted = recover() }()
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/org/name/resolve/main/w.bin", nil))
+	}()
+	if aborted != http.ErrAbortHandler {
+		t.Fatalf("panic = %v, want http.ErrAbortHandler", aborted)
+	}
+	if line := buf.String(); !strings.Contains(line, "GET /org/name/resolve/main/w.bin 200 3B ") {
+		t.Errorf("completion log missing request and bytes: %q", line)
+	}
+	out := c.Render()
+	for _, want := range []string{
+		"hf_cache_bytes_served_total 3\n",
+		`hf_cache_requests_total{route="file"} 1` + "\n",
+		`hf_cache_first_byte_total{route="file"} 1` + "\n",
+		`hf_cache_first_byte_seconds_total{route="file"} `,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("metrics missing %q:\n%s", want, out)
+		}
+	}
+}
+
 // TestLoadConfigIntegrityInterval covers the new env var.
 func TestLoadConfigIntegrityInterval(t *testing.T) {
 	t.Setenv("S3_ENDPOINT", "http://localhost:8333")

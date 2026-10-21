@@ -1413,6 +1413,260 @@ func TestMaxColdTransfersOverflowStreams(t *testing.T) {
 	}, "manifest entry for a.bin")
 }
 
+func TestTransferOverflowClosesSubscriber(t *testing.T) {
+	tr := newTransfer()
+	ch, ok := tr.subscribe()
+	if !ok {
+		t.Fatal("subscribe failed")
+	}
+	for i := 0; i <= fanBuffer; i++ {
+		tr.broadcast([]byte{byte(i)})
+	}
+	for i := 0; i < fanBuffer; i++ {
+		if got := <-ch; !bytes.Equal(got, []byte{byte(i)}) {
+			t.Fatalf("chunk %d = %v", i, got)
+		}
+	}
+	select {
+	case _, open := <-ch:
+		if open {
+			t.Fatal("dropped subscriber channel is still open")
+		}
+	default:
+		t.Fatal("dropped subscriber channel never closed")
+	}
+	p := &Proxy{}
+	tr.broadcast([]byte("later"))
+	p.endTransfer("key", tr, nil)
+	p.endTransfer("key", tr, nil)
+	tr.unsubscribe(ch)
+}
+
+func TestTransferEndTransferWakesSubscriber(t *testing.T) {
+	tr := newTransfer()
+	ch, _ := tr.subscribe()
+	p := &Proxy{}
+	p.endTransfer("key", tr, nil)
+	p.endTransfer("key", tr, nil)
+	select {
+	case _, open := <-ch:
+		if open {
+			t.Fatal("subscriber channel is still open")
+		}
+	default:
+		t.Fatal("endTransfer did not wake subscriber")
+	}
+	if _, ok := tr.subscribe(); ok {
+		t.Fatal("subscribe accepted a finished transfer")
+	}
+}
+
+type blockedSubscriberWriter struct {
+	*httptest.ResponseRecorder
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *blockedSubscriberWriter) Write(b []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	return w.ResponseRecorder.Write(b)
+}
+
+func TestServeFromTransferOverflowAborts(t *testing.T) {
+	tr := newTransfer()
+	w := &blockedSubscriberWriter{
+		ResponseRecorder: httptest.NewRecorder(),
+		entered:          make(chan struct{}),
+		release:          make(chan struct{}),
+	}
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(w.release) }) }
+	defer unblock()
+	var handled bool
+	var aborted any
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { aborted = recover() }()
+		handled = (&Proxy{}).serveFromTransfer(w, httptest.NewRequest(http.MethodGet, "/", nil), tr)
+	}()
+	waitFor(t, time.Second, func() bool {
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		return len(tr.subs) == 1
+	}, "subscriber registration")
+	tr.broadcast([]byte("head"))
+	select {
+	case <-w.entered:
+	case <-time.After(time.Second):
+		t.Fatal("subscriber never started writing")
+	}
+	for i := 0; i <= fanBuffer; i++ {
+		tr.broadcast([]byte("x"))
+	}
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("dropped subscriber hung")
+	}
+	if aborted != http.ErrAbortHandler {
+		t.Fatalf("panic = %v, handled = %v; want http.ErrAbortHandler", aborted, handled)
+	}
+	if got, want := w.Body.String(), "head"+strings.Repeat("x", fanBuffer); got != want {
+		t.Fatalf("body = %q, want %q", got, want)
+	}
+}
+
+func TestSubscriberZeroByteChunkIsData(t *testing.T) {
+	tr := newTransfer()
+	w := httptest.NewRecorder()
+	var handled bool
+	var aborted any
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { aborted = recover() }()
+		handled = (&Proxy{}).serveFromTransfer(w, httptest.NewRequest(http.MethodGet, "/", nil), tr)
+	}()
+	waitFor(t, time.Second, func() bool {
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		return len(tr.subs) == 1
+	}, "subscriber registration")
+	tr.broadcast([]byte{0})
+	tr.broadcast(nil)
+	(&Proxy{}).endTransfer("key", tr, nil)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("subscriber hung after clean EOF")
+	}
+	if aborted != nil || !handled {
+		t.Fatalf("panic = %v, handled = %v; want clean completion", aborted, handled)
+	}
+	if !bytes.Equal(w.Body.Bytes(), []byte{0}) {
+		t.Fatalf("body = %v, want [0]", w.Body.Bytes())
+	}
+}
+
+func TestSubscriberAbortedOnLeaderFailure(t *testing.T) {
+	up, _ := newFakeUpstream(t) // missing file: Range resume is refused
+	st := newMemStore()
+	p, _ := newTestProxy(t, up.URL, st)
+	tr := newTransfer()
+	hdr := http.Header{"Content-Length": {"10"}}
+	tr.setHeaders(hdr)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.serveFromTransfer(w, r, tr)
+	}))
+	defer srv.Close()
+	client := &http.Client{Timeout: 10 * time.Second}
+	type result struct {
+		body []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := client.Get(srv.URL)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		done <- result{body, err}
+	}()
+	waitFor(t, time.Second, func() bool {
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		return len(tr.subs) == 1
+	}, "subscriber registration")
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	go func() {
+		pw.Write([]byte("hello"))
+		pw.CloseWithError(io.ErrUnexpectedEOF)
+	}()
+	resp := &http.Response{Header: hdr, Body: pr}
+	func() {
+		defer p.endTransfer("key", tr, nil)
+		p.teeTransfer(io.Discard, resp, context.Background(), "org/name", sha1, "missing.bin", "key", tr)
+	}()
+	select {
+	case got := <-done:
+		if got.err != io.ErrUnexpectedEOF {
+			t.Fatalf("read error = %v, want unexpected EOF", got.err)
+		}
+		if string(got.body) != "hello" {
+			t.Fatalf("body = %q, want hello (no failure-marker byte)", got.body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("subscriber hung after upstream failure")
+	}
+}
+
+func TestSubscriberCleanEOFOnStorePutFailure(t *testing.T) {
+	st := newMemStore()
+	st.mu.Lock()
+	st.failPut = true
+	st.mu.Unlock()
+	p := New("http://upstream.invalid", st)
+	tr := newTransfer()
+	hdr := http.Header{"Content-Length": {"5"}}
+	tr.setHeaders(hdr)
+	w := httptest.NewRecorder()
+	var handled bool
+	var aborted any
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		p.endTransfer("key", tr, nil)
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("subscriber did not exit during cleanup")
+		}
+	})
+	go func() {
+		defer close(done)
+		defer func() { aborted = recover() }()
+		handled = p.serveFromTransfer(w, httptest.NewRequest(http.MethodGet, "/", nil), tr)
+	}()
+	waitFor(t, time.Second, func() bool {
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		return len(tr.subs) == 1
+	}, "subscriber registration")
+
+	resp := &http.Response{Header: hdr, Body: io.NopCloser(strings.NewReader("hello"))}
+	defer resp.Body.Close()
+	var leader bytes.Buffer
+	func() {
+		defer p.endTransfer("key", tr, nil)
+		p.teeTransfer(&leader, resp, context.Background(), "org/name", sha1, "f.bin", "key", tr)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("subscriber hung after store Put failure")
+	}
+	if aborted != nil || !handled {
+		t.Errorf("panic = %v, handled = %v; want clean completion", aborted, handled)
+	}
+	if got := w.Body.String(); got != "hello" {
+		t.Errorf("subscriber body = %q, want hello (no failure-marker byte)", got)
+	}
+	if got := leader.String(); got != "hello" {
+		t.Errorf("leader body = %q, want hello", got)
+	}
+	if st.has(manifestKey(sha1)) {
+		t.Error("failed store Put published a manifest")
+	}
+}
+
 // TestMaxColdTransfersEvictionNoPanic: the cap-eviction path calls
 // endTransfer explicitly (deregister so same-key requests don't join a dead
 // transfer) and then returns into its own deferred endTransfer — closing

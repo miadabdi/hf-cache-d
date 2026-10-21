@@ -88,20 +88,22 @@ func logMiddleware(c *metrics.Counters, logger *log.Logger) func(http.Handler) h
 			c.AddRequest(routeOf(r.URL.Path)) // at entry: a scrape sees itself
 			start := time.Now()
 			cw := &countersWriter{ResponseWriter: w, status: http.StatusOK}
-			next.ServeHTTP(cw, r)
-			if !cw.firstByte.IsZero() {
-				c.AddFirstByte(routeOf(r.URL.Path), cw.firstByte.Sub(start))
-			}
+			defer func() {
+				if !cw.firstByte.IsZero() {
+					c.AddFirstByte(routeOf(r.URL.Path), cw.firstByte.Sub(start))
+				}
 
-			cache, commit := cw.Header().Get("X-Cache"), cw.Header().Get("X-Repo-Commit")
-			at := ""
-			if commit != "" {
-				at = "@" + commit
-			}
-			logger.Printf("%s %s %d %dB %s cache=%s%s",
-				r.Method, r.URL.Path, cw.status, cw.bytes,
-				time.Since(start).Round(time.Microsecond), cache, at)
-			c.AddBytesServed(cw.bytes)
+				cache, commit := cw.Header().Get("X-Cache"), cw.Header().Get("X-Repo-Commit")
+				at := ""
+				if commit != "" {
+					at = "@" + commit
+				}
+				logger.Printf("%s %s %d %dB %s cache=%s%s",
+					r.Method, r.URL.Path, cw.status, cw.bytes,
+					time.Since(start).Round(time.Microsecond), cache, at)
+				c.AddBytesServed(cw.bytes)
+			}()
+			next.ServeHTTP(cw, r)
 		})
 	}
 }
