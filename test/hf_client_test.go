@@ -155,6 +155,8 @@ func TestHFClientPublicSnapshot(t *testing.T) {
 // local repo across the whole sequence (shadowing).
 func TestHFClientSealedModel(t *testing.T) {
 	st := newComposeStore(t)
+	// Also parse the tree listing (needs "oid"); inherited by runClient.
+	t.Setenv("HF_CLIENT_LIST_TREE", "1")
 
 	var upstreamHits int32
 	pub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

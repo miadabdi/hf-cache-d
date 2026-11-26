@@ -19,6 +19,7 @@ Exit status: 0 on success or expected failure, 1 otherwise (traceback on
 stderr for unexpected failures).
 """
 
+import os
 import sys
 import traceback
 
@@ -37,12 +38,14 @@ def main() -> int:
             token=False,  # anonymous and deterministic: no ambient token
         )
         # snapshot_download uses repo-info siblings; the tree listing is a
-        # separate parse (RepoFile/RepoFolder need "oid"), so exercise it too.
-        list(
-            HfApi(endpoint=endpoint).list_repo_tree(
-                repo_id, revision=revision, recursive=True, token=False
+        # separate parse (RepoFile/RepoFolder need "oid"). Opt-in: the public
+        # test's fake upstream has no tree route; the sealed lane synthesizes one.
+        if os.environ.get("HF_CLIENT_LIST_TREE") == "1" and not expect_error:
+            list(
+                HfApi(endpoint=endpoint).list_repo_tree(
+                    repo_id, revision=revision, recursive=True, token=False
+                )
             )
-        )
     except Exception as exc:  # reported here, asserted Go-side
         if not expect_error:
             traceback.print_exc()
