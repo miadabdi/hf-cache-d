@@ -22,7 +22,7 @@ stderr for unexpected failures).
 import sys
 import traceback
 
-from huggingface_hub import snapshot_download
+from huggingface_hub import HfApi, snapshot_download
 
 
 def main() -> int:
@@ -35,6 +35,13 @@ def main() -> int:
             local_dir=local_dir,
             revision=revision,
             token=False,  # anonymous and deterministic: no ambient token
+        )
+        # snapshot_download uses repo-info siblings; the tree listing is a
+        # separate parse (RepoFile/RepoFolder need "oid"), so exercise it too.
+        list(
+            HfApi(endpoint=endpoint).list_repo_tree(
+                repo_id, revision=revision, recursive=True, token=False
+            )
         )
     except Exception as exc:  # reported here, asserted Go-side
         if not expect_error:

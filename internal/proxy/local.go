@@ -8,6 +8,8 @@
 package proxy
 
 import (
+	gitsha1 "crypto/sha1" // alias: package tests declare a sha1 identifier
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -107,7 +109,7 @@ func (p *Proxy) handleModelsLocal(w http.ResponseWriter, r *http.Request, repo, 
 
 	var body []byte
 	if kind == "tree" {
-		body = p.localTree(m)
+		body = p.localTree(m, v.Commit)
 	} else {
 		body = p.localInfo(repo, v, m)
 	}
@@ -136,13 +138,23 @@ func (p *Proxy) localInfo(repo string, v local.Version, m *manifest.Manifest) []
 }
 
 // localTree synthesizes the HF tree listing (recursive, single page) from
-// the manifest's Files map.
-func (p *Proxy) localTree(m *manifest.Manifest) []byte {
-	type entry struct {
-		Type string `json:"type"`
-		Path string `json:"path"`
-		Size int64  `json:"size"` // always present: 0-byte files are legal
+// the manifest's Files map. Every entry carries the "oid" huggingface_hub
+// requires (RepoFile.blob_id / RepoFolder.tree_id). Files are LFS-shaped: oid
+// is the git blob id of the LFS pointer text, as HF reports for LFS files.
+func (p *Proxy) localTree(m *manifest.Manifest, commit string) []byte {
+	type lfsInfo struct {
+		OID         string `json:"oid"`
+		Size        int64  `json:"size"`
+		PointerSize int    `json:"pointerSize"`
 	}
+	type entry struct {
+		Type string   `json:"type"`
+		OID  string   `json:"oid"`
+		Path string   `json:"path"`
+		Size int64    `json:"size"` // always present: 0-byte files are legal
+		LFS  *lfsInfo `json:"lfs,omitempty"`
+	}
+	sum1 := func(s string) string { h := gitsha1.Sum([]byte(s)); return hex.EncodeToString(h[:]) }
 	seen := map[string]bool{}
 	out := []entry{}
 	for _, f := range sortedFilePaths(m) {
@@ -150,10 +162,16 @@ func (p *Proxy) localTree(m *manifest.Manifest) []byte {
 		for dir := range dirsOf(f) {
 			if !seen[dir] {
 				seen[dir] = true
-				out = append(out, entry{Type: "directory", Path: dir})
+				// ponytail: not a real git tree hash, just stable and opaque per version; compute real tree hashes only if a client ever verifies them.
+				out = append(out, entry{Type: "directory", Path: dir, OID: sum1(commit + "\x00" + dir)})
 			}
 		}
-		out = append(out, entry{Type: "file", Path: f, Size: m.Sizes[f]})
+		ptr := fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n", m.Files[f], m.Sizes[f])
+		out = append(out, entry{
+			Type: "file", Path: f, Size: m.Sizes[f],
+			OID: sum1(fmt.Sprintf("blob %d\x00%s", len(ptr), ptr)),
+			LFS: &lfsInfo{OID: m.Files[f], Size: m.Sizes[f], PointerSize: len(ptr)},
+		})
 	}
 	b, _ := json.Marshal(out)
 	return b

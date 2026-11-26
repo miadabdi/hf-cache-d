@@ -711,7 +711,14 @@ func TestLocalModelShadowingAndServing(t *testing.T) {
 	}
 	var tree []struct {
 		Type string `json:"type"`
+		OID  string `json:"oid"`
 		Path string `json:"path"`
+		Size int64  `json:"size"`
+		LFS  *struct {
+			OID         string `json:"oid"`
+			Size        int64  `json:"size"`
+			PointerSize int    `json:"pointerSize"`
+		} `json:"lfs"`
 	}
 	if err := json.Unmarshal(b, &tree); err != nil {
 		t.Fatal(err)
@@ -723,6 +730,23 @@ func TestLocalModelShadowingAndServing(t *testing.T) {
 	for _, e := range tree {
 		if wantPaths[e.Path] != e.Type {
 			t.Errorf("tree entry %s = %s, want %s", e.Path, e.Type, wantPaths[e.Path])
+		}
+		if e.OID == "" {
+			t.Errorf("tree entry %s has no oid (huggingface_hub requires it)", e.Path)
+		}
+		if e.Type != "file" {
+			continue
+		}
+		if e.LFS == nil || e.LFS.OID != sums2[e.Path] || e.LFS.Size != e.Size {
+			t.Errorf("tree file %s lfs = %+v, want sha %s size %d", e.Path, e.LFS, sums2[e.Path], e.Size)
+		}
+		if e.Path == "model.bin" {
+			// Independent expectation: git blob sha1 of the 127-byte LFS pointer
+			// ("version ...\noid sha256:<sum>\nsize 10\n") for "v2 weights",
+			// precomputed outside the code under test.
+			if e.OID != "37fc98e9096ecdfca2c67131bc79eb1fc4c06d71" || e.LFS.PointerSize != 127 || e.Size != 10 {
+				t.Errorf("model.bin oid/pointerSize/size = %s/%d/%d", e.OID, e.LFS.PointerSize, e.Size)
+			}
 		}
 	}
 
